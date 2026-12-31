@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -227,12 +229,12 @@ func TestIAMVerifier_MLDSA65_StaticAndJWKS(t *testing.T) {
 	}
 }
 
-func TestIAMVerifier_RS256_DeniedByDefaultAndOptIn(t *testing.T) {
+func TestIAMVerifier_RS256_UnconditionallyRejected(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
-	kid := LibtrustKeyID(&rsaKey.PublicKey)
+	const kid = "legacy-rsa-kid-1"
 
 	now := time.Now().UTC()
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
@@ -266,37 +268,21 @@ func TestIAMVerifier_RS256_DeniedByDefaultAndOptIn(t *testing.T) {
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 
-	// 0. Default Pure-PQ verifier MUST reject RS256 fail-closed even if RSA key is loaded.
-	vStrict := NewIAMVerifier(IAMVerifierConfig{Service: DefaultAuthService})
-	if err := vStrict.AddPEM(certPEM); err != nil {
-		t.Fatalf("AddPEM: %v", err)
+	// 1. RSA PEM bundle MUST be rejected (ML-DSA-65 only) and RS256 token MUST fail.
+	vPEM := NewIAMVerifier(IAMVerifierConfig{Service: DefaultAuthService})
+	if err := vPEM.AddPEM(certPEM); err == nil {
+		t.Fatalf("AddPEM unexpectedly accepted RSA-only PEM bundle")
 	}
-	if _, err := vStrict.Verify(context.Background(), signed); err == nil {
-		t.Fatalf("default Pure-PQ verifier unexpectedly accepted RS256 token")
-	}
-
-	// 1. Explicit AllowLegacyRS256 opt-in via PEM cert bundle.
-	vPEM := NewIAMVerifier(IAMVerifierConfig{
-		Service:          DefaultAuthService,
-		AllowLegacyRS256: true,
-	})
-	if err := vPEM.AddPEM(certPEM); err != nil {
-		t.Fatalf("AddPEM: %v", err)
-	}
-	claims, err := vPEM.Verify(context.Background(), signed)
-	if err != nil {
-		t.Fatalf("verify RS256 via PEM with AllowLegacyRS256: %v", err)
-	}
-	if !claims.AllowsScope("@acme", "push") || claims.AllowsScope("@hanzo", "push") {
-		t.Fatalf("unexpected RS256 scope enforcement: %+v", claims.Access)
+	if _, err := vPEM.Verify(context.Background(), signed); err == nil {
+		t.Fatalf("Pure-PQ verifier unexpectedly accepted RS256 token")
 	}
 
-	// 2. Explicit AllowLegacyRS256 opt-in via Pure-PQ TLS JWKS endpoint.
+	// 2. Even if a Pure-PQ TLS JWKS endpoint returns a matching RSA JWK, RS256 MUST be rejected.
 	jwksSrv, pqClient := newPurePQTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"keys": []map[string]string{{
 				"kty": "RSA",
-				"alg": AlgRS256,
+				"alg": "RS256",
 				"use": "sig",
 				"kid": kid,
 				"n":   base64.RawURLEncoding.EncodeToString(rsaKey.PublicKey.N.Bytes()),
@@ -307,13 +293,56 @@ func TestIAMVerifier_RS256_DeniedByDefaultAndOptIn(t *testing.T) {
 	defer jwksSrv.Close()
 
 	vJWKS := NewIAMVerifier(IAMVerifierConfig{
-		Service:          DefaultAuthService,
-		JWKSURLs:         []string{jwksSrv.URL},
-		HTTPClient:       pqClient,
-		AllowLegacyRS256: true,
+		Service:    DefaultAuthService,
+		JWKSURLs:   []string{jwksSrv.URL},
+		HTTPClient: pqClient,
 	})
-	if _, err := vJWKS.Verify(context.Background(), signed); err != nil {
-		t.Fatalf("verify RS256 via JWKS with AllowLegacyRS256: %v", err)
+	if _, err := vJWKS.Verify(context.Background(), signed); err == nil {
+		t.Fatalf("Pure-PQ verifier unexpectedly accepted RS256 token via JWKS")
+	}
+}
+
+func TestIAMVerifier_AddPEM_MLDSA65(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate ML-DSA-65 key: %v", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "hanzo-iam-mldsa65"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.PublicKey(), priv)
+	if err != nil {
+		t.Fatalf("create ML-DSA-65 cert: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	v := NewIAMVerifier(IAMVerifierConfig{Service: DefaultAuthService})
+	if err := v.AddPEM(certPEM); err != nil {
+		t.Fatalf("AddPEM ML-DSA-65: %v", err)
+	}
+
+	tok := jwt.NewWithClaims(SigningMethodMLDSA65, Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    DefaultIAMIssuer,
+			Subject:   "hanzo/ci",
+			Audience:  jwt.ClaimStrings{DefaultAuthService},
+			ExpiresAt: jwt.NewNumericDate(now.Add(10 * time.Minute)),
+			NotBefore: jwt.NewNumericDate(now.Add(-time.Minute)),
+			IssuedAt:  jwt.NewNumericDate(now),
+		},
+		Owner: "hanzo",
+		Org:   "hanzo",
+	})
+	signed, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatalf("sign MLDSA65: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), signed); err != nil {
+		t.Fatalf("verify MLDSA65 via PEM cert: %v", err)
 	}
 }
 
@@ -441,5 +470,107 @@ func TestPurePQServerAndClientTLS_MLKEM1024_FullChainMLDSA(t *testing.T) {
 	}
 	if err := ValidatePurePQKVURL("zap+pq://127.0.0.1:9182/3"); err != nil {
 		t.Fatalf("expected zap+pq:// to be accepted: %v", err)
+	}
+}
+
+func TestResolveZAPTLSDefaultsAndCanonicalEnv(t *testing.T) {
+	t.Setenv("HANZO_ZAP_TLS_CERT", "")
+	t.Setenv("HANZO_ZAP_TLS_KEY", "")
+	t.Setenv("HANZO_ZAP_TLS_CA", "")
+	t.Setenv("HANZO_ZAP_TLS_SERVER_NAME", "")
+
+	cert, key, ca := ResolveZAPTLSPaths("")
+	if cert != DefaultZAPTLSCert || key != DefaultZAPTLSKey || ca != DefaultZAPTLSCA {
+		t.Fatalf("default paths = (%q, %q, %q), want (%q, %q, %q)", cert, key, ca, DefaultZAPTLSCert, DefaultZAPTLSKey, DefaultZAPTLSCA)
+	}
+	if sn := ResolveZAPServerName(""); sn != DefaultZAPServerName {
+		t.Fatalf("default server name = %q, want %q", sn, DefaultZAPServerName)
+	}
+
+	dir := t.TempDir()
+	wantCert := filepath.Join(dir, "custom.crt")
+	wantKey := filepath.Join(dir, "custom.key")
+	wantCA := filepath.Join(dir, "custom-ca.crt")
+	t.Setenv("HANZO_ZAP_TLS_CERT", wantCert)
+	t.Setenv("HANZO_ZAP_TLS_KEY", wantKey)
+	t.Setenv("HANZO_ZAP_TLS_CA", wantCA)
+	t.Setenv("HANZO_ZAP_TLS_SERVER_NAME", "custom.internal")
+
+	cert, key, ca = ResolveZAPTLSPaths("")
+	if cert != wantCert || key != wantKey || ca != wantCA {
+		t.Fatalf("env paths = (%q, %q, %q), want (%q, %q, %q)", cert, key, ca, wantCert, wantKey, wantCA)
+	}
+	if sn := ResolveZAPServerName(""); sn != "custom.internal" {
+		t.Fatalf("env server name = %q, want custom.internal", sn)
+	}
+
+	// Explicit tlsDir takes precedence over env vars.
+	dirCert, dirKey, dirCA := ResolveZAPTLSPaths(dir)
+	if dirCert != filepath.Join(dir, "tls.crt") || dirKey != filepath.Join(dir, "tls.key") || dirCA != filepath.Join(dir, "ca.crt") {
+		t.Fatalf("explicit dir paths = (%q, %q, %q)", dirCert, dirKey, dirCA)
+	}
+
+	// Verify file-backed LoadPurePQServerTLSConfig/LoadPurePQClientTLSConfig via canonical env.
+	caPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate CA ML-DSA-65: %v", err)
+	}
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "hanzo-pq-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPriv.PublicKey(), caPriv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	leafPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate leaf ML-DSA-65: %v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "custom.internal"},
+		DNSNames:     []string{"custom.internal"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafPriv.PublicKey(), caPriv)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafPriv)
+	if err != nil {
+		t.Fatalf("marshal ML-DSA-65 PKCS8 key: %v", err)
+	}
+	if err := os.WriteFile(wantCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+	if err := os.WriteFile(wantCert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(wantKey, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if _, err := LoadPurePQServerTLSConfig(""); err != nil {
+		t.Fatalf("LoadPurePQServerTLSConfig via HANZO_ZAP_TLS_*: %v", err)
+	}
+	cliCfg, err := LoadPurePQClientTLSConfig("", "")
+	if err != nil {
+		t.Fatalf("LoadPurePQClientTLSConfig via HANZO_ZAP_TLS_*: %v", err)
+	}
+	if cliCfg.ServerName != "custom.internal" {
+		t.Fatalf("client ServerName = %q, want custom.internal", cliCfg.ServerName)
 	}
 }

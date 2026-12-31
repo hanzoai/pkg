@@ -3,7 +3,7 @@
 
 // Package pkg implements a stateless, S3-backed, pure-Go multi-ecosystem
 // package registry (npm/Bun, Go module proxy, Cargo sparse index, PyPI, and
-// generic artifacts) with Hanzo IAM (MLDSA65 + RS256) bearer authentication
+// generic artifacts) with Pure-PQ Hanzo IAM (MLDSA65) bearer authentication
 // and Pure-PQ mTLS 1.3 ZAP transport.
 //
 // It is designed to mount directly as a thin http.Handler plugin inside

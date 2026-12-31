@@ -55,10 +55,9 @@ func run(logger *slog.Logger) error {
 		return errors.New("pkg: PKG_ZAP_LISTEN must be set")
 	}
 
-	tlsDir := pkg.ResolveZAPTLSDir("")
-	pqClientTLS, err := pkg.LoadPurePQClientTLSConfig(tlsDir, "")
+	pqClientTLS, err := pkg.LoadPurePQClientTLSConfig("", "")
 	if err != nil {
-		return fmt.Errorf("pkg: Pure-PQ outbound client TLS (%s): %w", tlsDir, err)
+		return fmt.Errorf("pkg: Pure-PQ outbound client TLS: %w", err)
 	}
 	pqHTTPClient, err := pkg.NewPurePQHTTPClient(pqClientTLS, 15*time.Second)
 	if err != nil {
@@ -99,11 +98,10 @@ func run(logger *slog.Logger) error {
 	}
 
 	verifier := pkg.NewIAMVerifier(pkg.IAMVerifierConfig{
-		Service:          authService,
-		Issuers:          issuers,
-		JWKSURLs:         jwksURLs,
-		HTTPClient:       pqHTTPClient,
-		AllowLegacyRS256: envBool("PKG_AUTH_ALLOW_LEGACY_RS256", false),
+		Service:    authService,
+		Issuers:    issuers,
+		JWKSURLs:   jwksURLs,
+		HTTPClient: pqHTTPClient,
 	})
 	if certFile := strings.TrimSpace(os.Getenv("PKG_AUTH_CERT_FILE")); certFile != "" {
 		if err := verifier.LoadPEMFile(certFile); err != nil {
@@ -132,9 +130,9 @@ func run(logger *slog.Logger) error {
 	)
 
 	if zapListen != "" {
-		pqTLS, err := pkg.LoadPurePQServerTLSConfig(tlsDir)
+		pqTLS, err := pkg.LoadPurePQServerTLSConfig("")
 		if err != nil {
-			return fmt.Errorf("pkg: Pure-PQ ZAP TLS (%s): %w", tlsDir, err)
+			return fmt.Errorf("pkg: Pure-PQ ZAP TLS: %w", err)
 		}
 		rawLn, err := net.Listen("tcp", zapListen)
 		if err != nil {

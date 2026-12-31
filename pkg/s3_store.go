@@ -104,9 +104,11 @@ func NewS3Store(client *hs3.Client, bucket string, opts ...S3Option) (*S3Store, 
 // PKG_S3_REGION / S3_REGION, PKG_S3_BUCKET / S3_BUCKET) and optional KV_URL
 // (zap+pq://127.0.0.1:9182/3).
 //
-// Plaintext http:// S3 endpoints and S3_SECURE=false are rejected fail-closed;
-// all S3 network traffic uses a pooled Pure-PQ mTLS 1.3 transport
-// (ML-KEM-1024 + full-chain ML-DSA-65/87 + TLS 1.3 ClientSessionCache).
+// Plaintext http:// S3 endpoints are rejected fail-closed; all S3 network
+// traffic uses a pooled Pure-PQ mTLS 1.3 transport (ML-KEM-1024 + full-chain
+// ML-DSA-65/87 + TLS 1.3 ClientSessionCache) configured via built-in defaults
+// (/etc/hanzo/pq-zap-tls/{tls.crt,tls.key,ca.crt}, hanzo-pq-zap.internal) or
+// canonical HANZO_ZAP_TLS_{CERT,KEY,CA,SERVER_NAME}.
 func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 	ak := envFirst("PKG_S3_ACCESS_KEY", "S3_ADMIN_ACCESS_KEY", "S3_ACCESS_KEY")
 	sk := envFirst("PKG_S3_SECRET_KEY", "S3_ADMIN_SECRET_KEY", "S3_SECRET_KEY")
@@ -116,9 +118,6 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 	ep := envFirst("PKG_S3_ENDPOINT", "S3_ADMIN_ENDPOINT", "S3_ENDPOINT")
 	if ep == "" {
 		ep = defaultS3Endpoint
-	}
-	if !envBool("S3_SECURE", true) {
-		return nil, fmt.Errorf("%w: S3_SECURE=false is forbidden", ErrPurePQRequired)
 	}
 	lower := strings.ToLower(ep)
 	switch {
@@ -146,8 +145,7 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 		bucket = defaultS3Bucket
 	}
 
-	s3ServerName := envFirst("PKG_S3_TLS_SERVER_NAME", "S3_TLS_SERVER_NAME")
-	pqTLS, err := LoadPurePQClientTLSConfig(ResolveZAPTLSDir(""), s3ServerName)
+	pqTLS, err := LoadPurePQClientTLSConfig("", "")
 	if err != nil {
 		return nil, fmt.Errorf("pkg: init Pure-PQ S3 TLS: %w", err)
 	}
@@ -466,12 +464,4 @@ func envFirst(keys ...string) string {
 		}
 	}
 	return ""
-}
-
-func envBool(key string, fallback bool) bool {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return fallback
-	}
-	return strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
 }

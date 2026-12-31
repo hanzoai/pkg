@@ -18,56 +18,63 @@ import (
 	"time"
 )
 
-// DefaultZAPTLSDir is the mounted Secret/hanzo-pq-zap-tls directory in k3s.
-const DefaultZAPTLSDir = "/etc/hanzo/pq-zap-tls"
-
-// DefaultZAPServerName is the canonical SNI / DNS SAN issued by the ONE Hanzo
-// PQ CA (Secret/hanzo-pq-zap-tls).
-const DefaultZAPServerName = "hanzo-pq-zap.internal"
+const (
+	// DefaultZAPTLSDir is the mounted Secret/hanzo-pq-zap-tls directory in k3s.
+	DefaultZAPTLSDir = "/etc/hanzo/pq-zap-tls"
+	// DefaultZAPTLSCert is the canonical Pure-PQ mTLS certificate path.
+	DefaultZAPTLSCert = "/etc/hanzo/pq-zap-tls/tls.crt"
+	// DefaultZAPTLSKey is the canonical Pure-PQ mTLS private key path.
+	DefaultZAPTLSKey = "/etc/hanzo/pq-zap-tls/tls.key"
+	// DefaultZAPTLSCA is the canonical Pure-PQ mTLS CA bundle path.
+	DefaultZAPTLSCA = "/etc/hanzo/pq-zap-tls/ca.crt"
+	// DefaultZAPServerName is the canonical SNI / DNS SAN issued by the ONE Hanzo
+	// PQ CA (Secret/hanzo-pq-zap-tls).
+	DefaultZAPServerName = "hanzo-pq-zap.internal"
+)
 
 // ErrPurePQRequired is returned fail-closed whenever a listener, outbound
 // transport, or peer fails strict Pure-PQ mTLS 1.3 invariants
 // (TLS 1.3 + ML-KEM-1024 + full-chain FIPS 204 ML-DSA-65/87).
 var ErrPurePQRequired = errors.New("pkg: Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) required")
 
-// ResolveZAPTLSDir resolves the Pure-PQ mTLS bundle directory from explicit
-// argument, standard Hanzo env vars, or DefaultZAPTLSDir.
-func ResolveZAPTLSDir(explicit string) string {
-	if s := strings.TrimSpace(explicit); s != "" {
-		return s
+// ResolveZAPTLSPaths resolves the Pure-PQ mTLS certificate, key, and CA paths.
+// When tlsDir is non-empty, files are resolved inside tlsDir ({tls.crt,
+// tls.key, ca.crt}). Otherwise, canonical HANZO_ZAP_TLS_{CERT,KEY,CA} env vars
+// override the built-in defaults under /etc/hanzo/pq-zap-tls.
+func ResolveZAPTLSPaths(tlsDir string) (certPath, keyPath, caPath string) {
+	if dir := strings.TrimSpace(tlsDir); dir != "" {
+		return filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt")
 	}
-	for _, k := range []string{
-		"PKG_ZAP_TLS_DIR",
-		"HANZO_ZAP_TLS_DIR",
-		"HA_QUASAR_TLS_DIR",
-		"HANZO_PQ_TLS_DIR",
-	} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
-		}
+	certPath = DefaultZAPTLSCert
+	if v := strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CERT")); v != "" {
+		certPath = v
 	}
-	return DefaultZAPTLSDir
+	keyPath = DefaultZAPTLSKey
+	if v := strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_KEY")); v != "" {
+		keyPath = v
+	}
+	caPath = DefaultZAPTLSCA
+	if v := strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CA")); v != "" {
+		caPath = v
+	}
+	return certPath, keyPath, caPath
 }
 
-// ResolveZAPServerName resolves the canonical Pure-PQ TLS SNI server name.
+// ResolveZAPServerName resolves the canonical Pure-PQ TLS SNI server name from
+// explicit argument, HANZO_ZAP_TLS_SERVER_NAME, or DefaultZAPServerName.
 func ResolveZAPServerName(explicit string) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, k := range []string{
-		"PKG_ZAP_TLS_SERVER_NAME",
-		"HANZO_ZAP_TLS_SERVER_NAME",
-		"HA_QUASAR_TLS_SERVER_NAME",
-	} {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
-		}
+	if v := strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_SERVER_NAME")); v != "" {
+		return v
 	}
 	return DefaultZAPServerName
 }
 
 // LoadPurePQServerTLSConfig loads a fail-closed Pure-PQ mTLS 1.3 server TLS
-// configuration from tlsDir ({ca.crt, tls.crt, tls.key}).
+// configuration from tlsDir (or canonical HANZO_ZAP_TLS_{CERT,KEY,CA} /
+// /etc/hanzo/pq-zap-tls defaults when tlsDir is empty).
 func LoadPurePQServerTLSConfig(tlsDir string) (*tls.Config, error) {
 	cert, pool, err := loadPurePQBundle(tlsDir)
 	if err != nil {
@@ -105,7 +112,7 @@ func LoadPurePQClientTLSConfig(tlsDir, serverName string) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BuildPurePQClientTLSConfig(cert, roots, serverName)
+	return BuildPurePQClientTLSConfig(cert, roots, ResolveZAPServerName(serverName))
 }
 
 // BuildPurePQClientTLSConfig constructs a fail-closed Pure-PQ mTLS 1.3 client
@@ -119,6 +126,9 @@ func BuildPurePQClientTLSConfig(cert tls.Certificate, roots *x509.CertPool, serv
 		return nil, err
 	}
 	sn := strings.TrimSpace(serverName)
+	if sn == "" {
+		sn = DefaultZAPServerName
+	}
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
@@ -173,9 +183,11 @@ func NewPurePQHTTPClient(tlsCfg *tls.Config, timeout time.Duration) (*http.Clien
 }
 
 // NewPurePQHTTPClientFromEnv loads the canonical Pure-PQ mTLS 1.3 bundle from
-// env/DefaultZAPTLSDir and builds a pooled Pure-PQ http.Client.
+// HANZO_ZAP_TLS_{CERT,KEY,CA,SERVER_NAME} (defaulting to
+// /etc/hanzo/pq-zap-tls/{tls.crt,tls.key,ca.crt} and hanzo-pq-zap.internal)
+// and builds a pooled Pure-PQ http.Client.
 func NewPurePQHTTPClientFromEnv(timeout time.Duration) (*http.Client, error) {
-	cfg, err := LoadPurePQClientTLSConfig(ResolveZAPTLSDir(""), "")
+	cfg, err := LoadPurePQClientTLSConfig("", "")
 	if err != nil {
 		return nil, err
 	}
@@ -214,18 +226,14 @@ func ValidatePurePQKVURL(rawURL string) error {
 }
 
 func loadPurePQBundle(tlsDir string) (tls.Certificate, *x509.CertPool, error) {
-	tlsDir = ResolveZAPTLSDir(tlsDir)
-	caPath := filepath.Join(tlsDir, "ca.crt")
+	certPath, keyPath, caPath := ResolveZAPTLSPaths(tlsDir)
 	caPEM, err := os.ReadFile(caPath)
 	if err != nil {
-		return tls.Certificate{}, nil, fmt.Errorf("%w: read ca.crt: %w", ErrPurePQRequired, err)
+		return tls.Certificate{}, nil, fmt.Errorf("%w: read CA %s: %w", ErrPurePQRequired, caPath, err)
 	}
-	cert, err := tls.LoadX509KeyPair(
-		filepath.Join(tlsDir, "tls.crt"),
-		filepath.Join(tlsDir, "tls.key"),
-	)
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
-		return tls.Certificate{}, nil, fmt.Errorf("%w: load Pure-PQ cert/key: %w", ErrPurePQRequired, err)
+		return tls.Certificate{}, nil, fmt.Errorf("%w: load Pure-PQ cert/key (%s, %s): %w", ErrPurePQRequired, certPath, keyPath, err)
 	}
 	if err := verifyPurePQCert(cert); err != nil {
 		return tls.Certificate{}, nil, err
