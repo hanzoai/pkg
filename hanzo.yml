@@ -1,9 +1,23 @@
-# Hanzo CI/CD for hanzoai/pkg: .github/workflows/cicd.yml imports hanzoai/ci,
-# which reads this file. The build door builds each image, one BuildKit Job
-# per platform.
+# Canonical CI/CD config for hanzoai/pkg — read by .hanzo/workflows/cicd.yml
+# (hanzoai/ci/.github/workflows/build.yml@v1) on the Hanzo Factory runner fleet.
+#
+# Publishes multi-arch (linux/amd64 + linux/arm64) immutable OCI images to
+# oci.hanzo.ai/hanzoai/pkg. Deployment specs live in hanzo-inc/universe.
+
 images:
   - name: pkg
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/pkg
-    platforms: [linux/amd64]
+    repo: oci.hanzo.ai/hanzoai/pkg
+    platforms:
+      - linux/amd64
+      - linux/arm64
+
+test:
+  - name: go-vet-and-test
+    run: |
+      set -euo pipefail
+      go vet ./...
+      go test -race -count=1 ./...
+  - name: yaml-lint
+    run: make lint

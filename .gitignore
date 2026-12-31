@@ -1,0 +1,10 @@
+*.pem
+*.key
+*.crt
+.env
+.DS_Store
+bin/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+QWEN.md
