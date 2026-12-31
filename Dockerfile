@@ -71,6 +71,6 @@ COPY --from=builder --chown=65500:65500 /out/tmp /tmp
 COPY --from=builder /out/pkg /bin/pkg
 
 USER 65500:65500
-EXPOSE 9653 4873
+EXPOSE 9653
 
 ENTRYPOINT ["/bin/pkg"]

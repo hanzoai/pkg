@@ -289,8 +289,13 @@ type IAMVerifierConfig struct {
 	// JWKSURLs is the list of remote JWKS endpoints (e.g.,
 	// "https://hanzo.id/v1/iam/registry/jwks", "https://hanzo.id/.well-known/jwks.json").
 	JWKSURLs []string
-	// HTTPClient is used to fetch remote JWKS documents.
+	// HTTPClient is used to fetch remote JWKS documents. When nil, a pooled
+	// Pure-PQ mTLS 1.3 client (ML-KEM-1024 + ML-DSA-65/87 + ClientSessionCache)
+	// is lazily initialized on first JWKS refresh.
 	HTTPClient *http.Client
+	// AllowLegacyRS256 permits legacy RSA-SHA256 tokens (e.g. external edge
+	// tokens). Defaults to false (Pure-PQ FIPS 204 MLDSA65 ONLY).
+	AllowLegacyRS256 bool
 	// CacheTTL bounds how long fetched JWKS keys stay cached (default 5m).
 	CacheTTL time.Duration
 	// Now overrides the clock for JWT expiry checks in tests.
@@ -303,15 +308,18 @@ type verifiedKey struct {
 }
 
 // IAMVerifier verifies Hanzo IAM bearer JWTs signed with Pure-PQ MLDSA65
-// (FIPS 204) or RS256. All other algorithms (including "none" and symmetric
-// HMAC such as HS256) are rejected fail-closed.
+// (FIPS 204) by default, with optional explicit opt-in to legacy RS256. All
+// other algorithms (including "none" and symmetric HMAC such as HS256) are
+// rejected fail-closed.
 type IAMVerifier struct {
-	service    string
-	issuers    []string
-	jwksURLs   []string
-	httpClient *http.Client
-	cacheTTL   time.Duration
-	now        func() time.Time
+	service          string
+	issuers          []string
+	jwksURLs         []string
+	allowLegacyRS256 bool
+	httpClient       *http.Client
+	httpClientMu     sync.Mutex
+	cacheTTL         time.Duration
+	now              func() time.Time
 
 	mu          sync.RWMutex
 	staticKeys  map[string]verifiedKey
@@ -319,7 +327,8 @@ type IAMVerifier struct {
 	lastRefresh time.Time
 }
 
-// NewIAMVerifier constructs an IAMVerifier enforcing MLDSA65 and RS256 only.
+// NewIAMVerifier constructs an IAMVerifier enforcing Pure-PQ MLDSA65 by default
+// (and RS256 only when AllowLegacyRS256 is explicitly enabled).
 func NewIAMVerifier(cfg IAMVerifierConfig) *IAMVerifier {
 	svc := strings.TrimSpace(cfg.Service)
 	if svc == "" {
@@ -340,10 +349,6 @@ func NewIAMVerifier(cfg IAMVerifierConfig) *IAMVerifier {
 			urls = append(urls, s)
 		}
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
-	}
 	ttl := cfg.CacheTTL
 	if ttl <= 0 {
 		ttl = defaultJWKSCacheTTL
@@ -353,15 +358,30 @@ func NewIAMVerifier(cfg IAMVerifierConfig) *IAMVerifier {
 		nowFn = time.Now
 	}
 	return &IAMVerifier{
-		service:    svc,
-		issuers:    issuers,
-		jwksURLs:   urls,
-		httpClient: hc,
-		cacheTTL:   ttl,
-		now:        nowFn,
-		staticKeys: make(map[string]verifiedKey),
-		remoteKeys: make(map[string]verifiedKey),
+		service:          svc,
+		issuers:          issuers,
+		jwksURLs:         urls,
+		allowLegacyRS256: cfg.AllowLegacyRS256,
+		httpClient:       cfg.HTTPClient,
+		cacheTTL:         ttl,
+		now:              nowFn,
+		staticKeys:       make(map[string]verifiedKey),
+		remoteKeys:       make(map[string]verifiedKey),
 	}
+}
+
+func (v *IAMVerifier) getHTTPClient() (*http.Client, error) {
+	v.httpClientMu.Lock()
+	defer v.httpClientMu.Unlock()
+	if v.httpClient != nil {
+		return v.httpClient, nil
+	}
+	hc, err := NewPurePQHTTPClientFromEnv(10 * time.Second)
+	if err != nil {
+		return nil, err
+	}
+	v.httpClient = hc
+	return hc, nil
 }
 
 // AddMLDSA65Key registers a static FIPS 204 ML-DSA-65 public key under kid.
@@ -444,12 +464,18 @@ func (v *IAMVerifier) AddPEM(pemBytes []byte) error {
 	return nil
 }
 
-// Verify parses and cryptographically verifies rawToken using MLDSA65 or RS256,
-// enforcing issuer, audience, expiry, and not-before claims fail-closed.
+// Verify parses and cryptographically verifies rawToken using Pure-PQ MLDSA65
+// (and RS256 only if AllowLegacyRS256 is explicitly enabled), enforcing issuer,
+// audience, expiry, and not-before claims fail-closed.
 func (v *IAMVerifier) Verify(ctx context.Context, rawToken string) (*Claims, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
 		return nil, errors.New("pkg: empty bearer token")
+	}
+
+	validMethods := []string{AlgMLDSA65}
+	if v.allowLegacyRS256 {
+		validMethods = append(validMethods, AlgRS256)
 	}
 
 	claims := &Claims{}
@@ -458,13 +484,13 @@ func (v *IAMVerifier) Verify(ctx context.Context, rawToken string) (*Claims, err
 		claims,
 		func(t *jwt.Token) (any, error) {
 			alg := t.Method.Alg()
-			if alg != AlgMLDSA65 && alg != AlgRS256 {
+			if alg != AlgMLDSA65 && (!v.allowLegacyRS256 || alg != AlgRS256) {
 				return nil, fmt.Errorf("pkg: disallowed token algorithm %q", alg)
 			}
 			kid, _ := t.Header["kid"].(string)
 			return v.resolveKey(ctx, alg, kid)
 		},
-		jwt.WithValidMethods([]string{AlgMLDSA65, AlgRS256}),
+		jwt.WithValidMethods(validMethods),
 		jwt.WithAudience(v.service),
 		jwt.WithTimeFunc(v.now),
 		jwt.WithLeeway(5*time.Second),
@@ -585,11 +611,18 @@ type jwkEntry struct {
 }
 
 func (v *IAMVerifier) fetchOneJWKS(ctx context.Context, jwksURL string) (map[string]verifiedKey, error) {
+	if err := ValidatePurePQHTTPURL(jwksURL); err != nil {
+		return nil, err
+	}
+	hc, err := v.getHTTPClient()
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := v.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +645,9 @@ func (v *IAMVerifier) fetchOneJWKS(ctx context.Context, jwksURL string) (map[str
 		}
 		alg, pub, ok := parseJWK(k)
 		if !ok {
+			continue
+		}
+		if alg == AlgRS256 && !v.allowLegacyRS256 {
 			continue
 		}
 		kid := strings.TrimSpace(k.Kid)

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Command pkg runs the optional standalone stateless Hanzo package registry
-// (npm/Bun, Go GOPROXY, Cargo sparse index, PyPI, generic artifacts) over
-// Pure-PQ mTLS 1.3 ZAP (:9653) and optional HTTP/h2c, backed by Hanzo S3 and
-// optional hanzod :9182 Pure-PQ ZAP KV cache.
+// (npm/Bun, Go GOPROXY, Cargo sparse index, PyPI, generic artifacts) strictly
+// over Pure-PQ mTLS 1.3 ZAP (:9653, ML-KEM-1024 + full-chain ML-DSA-65/87),
+// backed by Pure-PQ Hanzo S3 and optional hanzod :9182 Pure-PQ ZAP KV cache.
+// Zero plaintext TCP listeners.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -46,8 +48,21 @@ func main() {
 func run(logger *slog.Logger) error {
 	zapListen := envOr("PKG_ZAP_LISTEN", ":9653")
 	httpListen := strings.TrimSpace(os.Getenv("PKG_HTTP_LISTEN"))
+	if httpListen != "" && !strings.HasPrefix(httpListen, "unix://") {
+		return fmt.Errorf("%w: plaintext TCP PKG_HTTP_LISTEN (%q) is prohibited; use Pure-PQ mTLS 1.3 ZAP on PKG_ZAP_LISTEN (:9653) or unix:// UDS", pkg.ErrPurePQRequired, httpListen)
+	}
 	if zapListen == "" && httpListen == "" {
-		return errors.New("pkg: at least one of PKG_ZAP_LISTEN or PKG_HTTP_LISTEN must be set")
+		return errors.New("pkg: PKG_ZAP_LISTEN must be set")
+	}
+
+	tlsDir := pkg.ResolveZAPTLSDir("")
+	pqClientTLS, err := pkg.LoadPurePQClientTLSConfig(tlsDir, "")
+	if err != nil {
+		return fmt.Errorf("pkg: Pure-PQ outbound client TLS (%s): %w", tlsDir, err)
+	}
+	pqHTTPClient, err := pkg.NewPurePQHTTPClient(pqClientTLS, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("pkg: Pure-PQ outbound HTTP client: %w", err)
 	}
 
 	store, err := pkg.NewS3StoreFromEnv()
@@ -57,7 +72,13 @@ func run(logger *slog.Logger) error {
 	defer func() { _ = store.Close() }()
 
 	iamIssuer := strings.TrimRight(envOr("IAM_ISSUER", pkg.DefaultIAMIssuer), "/")
+	if err := pkg.ValidatePurePQHTTPURL(iamIssuer); err != nil {
+		return fmt.Errorf("pkg: invalid IAM_ISSUER: %w", err)
+	}
 	authRealm := envOr("PKG_AUTH_REALM", iamIssuer+"/v1/iam/registry/token")
+	if err := pkg.ValidatePurePQHTTPURL(authRealm); err != nil {
+		return fmt.Errorf("pkg: invalid PKG_AUTH_REALM: %w", err)
+	}
 	authService := envOr("PKG_AUTH_SERVICE", pkg.DefaultAuthService)
 
 	jwksURLs := splitCSV(os.Getenv("PKG_AUTH_JWKS_URL"))
@@ -67,15 +88,22 @@ func run(logger *slog.Logger) error {
 			iamIssuer + "/.well-known/jwks.json",
 		}
 	}
+	for _, u := range jwksURLs {
+		if err := pkg.ValidatePurePQHTTPURL(u); err != nil {
+			return fmt.Errorf("pkg: invalid PKG_AUTH_JWKS_URL: %w", err)
+		}
+	}
 	issuers := splitCSV(os.Getenv("PKG_AUTH_ISSUERS"))
 	if len(issuers) == 0 {
 		issuers = []string{pkg.DefaultRegistryIssuer, iamIssuer}
 	}
 
 	verifier := pkg.NewIAMVerifier(pkg.IAMVerifierConfig{
-		Service:  authService,
-		Issuers:  issuers,
-		JWKSURLs: jwksURLs,
+		Service:          authService,
+		Issuers:          issuers,
+		JWKSURLs:         jwksURLs,
+		HTTPClient:       pqHTTPClient,
+		AllowLegacyRS256: envBool("PKG_AUTH_ALLOW_LEGACY_RS256", false),
 	})
 	if certFile := strings.TrimSpace(os.Getenv("PKG_AUTH_CERT_FILE")); certFile != "" {
 		if err := verifier.LoadPEMFile(certFile); err != nil {
@@ -98,12 +126,12 @@ func run(logger *slog.Logger) error {
 
 	errCh := make(chan error, 2)
 	var (
-		zapSrv  *zaphttp.Server
-		httpSrv *http.Server
+		zapSrv     *zaphttp.Server
+		udsSrv     *http.Server
+		udsSockDir string
 	)
 
 	if zapListen != "" {
-		tlsDir := envOr("PKG_ZAP_TLS_DIR", envOr("HANZO_ZAP_TLS_DIR", pkg.DefaultZAPTLSDir))
 		pqTLS, err := pkg.LoadPurePQServerTLSConfig(tlsDir)
 		if err != nil {
 			return fmt.Errorf("pkg: Pure-PQ ZAP TLS (%s): %w", tlsDir, err)
@@ -133,21 +161,37 @@ func run(logger *slog.Logger) error {
 	}
 
 	if httpListen != "" {
+		sockPath := strings.TrimPrefix(httpListen, "unix://")
+		if !filepath.IsAbs(sockPath) {
+			return fmt.Errorf("pkg: PKG_HTTP_LISTEN unix:// path must be absolute: %q", sockPath)
+		}
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+			return fmt.Errorf("pkg: mkdir UDS parent: %w", err)
+		}
+		_ = os.Remove(sockPath)
+		udsLn, err := net.Listen("unix", sockPath)
+		if err != nil {
+			return fmt.Errorf("pkg: listen UDS %s: %w", sockPath, err)
+		}
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			_ = udsLn.Close()
+			return fmt.Errorf("pkg: chmod UDS %s: %w", sockPath, err)
+		}
+		udsSockDir = sockPath
 		h2s := &http2.Server{}
-		httpSrv = &http.Server{
-			Addr:              httpListen,
+		udsSrv = &http.Server{
 			Handler:           h2c.NewHandler(handler, h2s),
 			ReadHeaderTimeout: 30 * time.Second,
 			IdleTimeout:       2 * time.Minute,
 		}
-		logger.Info("listening HTTP/h2c",
-			"addr", httpListen,
+		logger.Info("listening local UDS HTTP/h2c",
+			"socket", sockPath,
 			"version", version,
 			"commit", commit,
 		)
 		go func() {
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("http serve: %w", err)
+			if err := udsSrv.Serve(udsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("uds serve: %w", err)
 			}
 		}()
 	}
@@ -157,6 +201,9 @@ func run(logger *slog.Logger) error {
 
 	select {
 	case err := <-errCh:
+		if udsSockDir != "" {
+			_ = os.Remove(udsSockDir)
+		}
 		return err
 	case sig := <-sigCh:
 		logger.Info("received shutdown signal; draining /readyz", "signal", sig.String())
@@ -166,8 +213,11 @@ func run(logger *slog.Logger) error {
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if httpSrv != nil {
-			_ = httpSrv.Shutdown(shutdownCtx)
+		if udsSrv != nil {
+			_ = udsSrv.Shutdown(shutdownCtx)
+		}
+		if udsSockDir != "" {
+			_ = os.Remove(udsSockDir)
 		}
 		if zapSrv != nil {
 			_ = zapSrv.Close()

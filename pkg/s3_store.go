@@ -101,8 +101,12 @@ func NewS3Store(client *hs3.Client, bucket string, opts ...S3Option) (*S3Store, 
 // environment variables (PKG_S3_ENDPOINT / S3_ADMIN_ENDPOINT / S3_ENDPOINT,
 // PKG_S3_ACCESS_KEY / S3_ADMIN_ACCESS_KEY / S3_ACCESS_KEY,
 // PKG_S3_SECRET_KEY / S3_ADMIN_SECRET_KEY / S3_SECRET_KEY,
-// PKG_S3_REGION / S3_REGION, S3_SECURE, PKG_S3_BUCKET / S3_BUCKET) and
-// optional KV_URL (e.g. zap+pq://127.0.0.1:9182/3).
+// PKG_S3_REGION / S3_REGION, PKG_S3_BUCKET / S3_BUCKET) and optional KV_URL
+// (zap+pq://127.0.0.1:9182/3).
+//
+// Plaintext http:// S3 endpoints and S3_SECURE=false are rejected fail-closed;
+// all S3 network traffic uses a pooled Pure-PQ mTLS 1.3 transport
+// (ML-KEM-1024 + full-chain ML-DSA-65/87 + TLS 1.3 ClientSessionCache).
 func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 	ak := envFirst("PKG_S3_ACCESS_KEY", "S3_ADMIN_ACCESS_KEY", "S3_ACCESS_KEY")
 	sk := envFirst("PKG_S3_SECRET_KEY", "S3_ADMIN_SECRET_KEY", "S3_SECRET_KEY")
@@ -113,14 +117,26 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 	if ep == "" {
 		ep = defaultS3Endpoint
 	}
-	secure := envBool("S3_SECURE", true)
-	lower := strings.ToLower(ep)
-	if strings.HasPrefix(lower, "https://") {
-		secure = true
-	} else if strings.HasPrefix(lower, "http://") {
-		secure = false
+	if !envBool("S3_SECURE", true) {
+		return nil, fmt.Errorf("%w: S3_SECURE=false is forbidden", ErrPurePQRequired)
 	}
-	ep = strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(ep, "https://"), "http://"), "/")
+	lower := strings.ToLower(ep)
+	switch {
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "tcp://"), strings.HasPrefix(lower, "zap://"):
+		return nil, fmt.Errorf("%w: plaintext S3 endpoint %q is forbidden", ErrPurePQRequired, ep)
+	case strings.HasPrefix(lower, "https://"):
+		ep = ep[len("https://"):]
+	case strings.HasPrefix(lower, "zap+pq://"):
+		ep = ep[len("zap+pq://"):]
+	case strings.HasPrefix(lower, "zap+purepq://"):
+		ep = ep[len("zap+purepq://"):]
+	case strings.Contains(lower, "://"):
+		return nil, fmt.Errorf("%w: unsupported S3 endpoint scheme in %q", ErrPurePQRequired, ep)
+	}
+	ep = strings.TrimRight(ep, "/")
+	if ep == "" {
+		return nil, fmt.Errorf("%w: empty S3 endpoint host", ErrPurePQRequired)
+	}
 	region := envFirst("PKG_S3_REGION", "S3_REGION")
 	if region == "" {
 		region = defaultS3Region
@@ -130,9 +146,20 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 		bucket = defaultS3Bucket
 	}
 
+	s3ServerName := envFirst("PKG_S3_TLS_SERVER_NAME", "S3_TLS_SERVER_NAME")
+	pqTLS, err := LoadPurePQClientTLSConfig(ResolveZAPTLSDir(""), s3ServerName)
+	if err != nil {
+		return nil, fmt.Errorf("pkg: init Pure-PQ S3 TLS: %w", err)
+	}
+	pqTransport, err := NewPurePQHTTPTransport(pqTLS)
+	if err != nil {
+		return nil, fmt.Errorf("pkg: init Pure-PQ S3 transport: %w", err)
+	}
+
 	cli, err := hs3.New(ep, &hs3.Options{
 		Creds:        credentials.NewStaticV4(ak, sk, ""),
-		Secure:       secure,
+		Secure:       true,
+		Transport:    pqTransport,
 		Region:       region,
 		BucketLookup: hs3.BucketLookupPath,
 	})
@@ -142,6 +169,9 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 
 	opts := []S3Option{WithRegion(region)}
 	if kvURL := envFirst("PKG_KV_URL", "KV_URL"); kvURL != "" {
+		if err := ValidatePurePQKVURL(kvURL); err != nil {
+			return nil, fmt.Errorf("pkg: validate KV_URL: %w", err)
+		}
 		kvOpt, err := kv.ParseURL(kvURL)
 		if err != nil {
 			return nil, fmt.Errorf("pkg: parse KV_URL: %w", err)
