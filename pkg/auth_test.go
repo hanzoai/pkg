@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -440,16 +441,30 @@ func TestPurePQServerAndClientTLS_MLKEM1024_FullChainMLDSA(t *testing.T) {
 		t.Fatalf("BuildPurePQClientTLSConfig must enable ClientSessionCache")
 	}
 
-	c1, c2 := net.Pipe()
-	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
 
 	srvErrCh := make(chan error, 1)
 	go func() {
-		sc := tls.Server(c1, srvTLS)
+		raw, err := ln.Accept()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer func() { _ = raw.Close() }()
+		sc := tls.Server(raw, srvTLS)
 		srvErrCh <- sc.Handshake()
 	}()
 
-	cc := tls.Client(c2, cliTLS)
+	rawClient, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	defer func() { _ = rawClient.Close() }()
+	cc := tls.Client(rawClient, cliTLS)
 	if err := cc.Handshake(); err != nil {
 		t.Fatalf("client PQ TLS handshake failed: %v", err)
 	}
@@ -572,5 +587,192 @@ func TestResolveZAPTLSDefaultsAndCanonicalEnv(t *testing.T) {
 	}
 	if cliCfg.ServerName != "custom.internal" {
 		t.Fatalf("client ServerName = %q, want custom.internal", cliCfg.ServerName)
+	}
+}
+
+func TestValidatePurePQKVURL_CanonicalZapAndRejectLegacy(t *testing.T) {
+	accepted := []string{
+		"zap://hanzod.zt/0",
+		"zap://hanzod.zt",
+		"ZAP://hanzod.zt/3",
+		"zap://hanzod.zt:9182/3",
+		"zap+pq://hanzod.zt/3",
+		"zap+purepq://127.0.0.1:9182/3",
+	}
+	for _, raw := range accepted {
+		if err := ValidatePurePQKVURL(raw); err != nil {
+			t.Fatalf("ValidatePurePQKVURL(%q) = %v, want nil", raw, err)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"   ",
+		"zap://",
+		"zap:///0",
+		"kv://hanzod.zt/0",
+		"kvs://hanzod.zt/0",
+		"redis://127.0.0.1:6379/0",
+		"rediss://hanzod.zt/0",
+		"http://hanzod.zt/0",
+		"https://hanzod.zt/0",
+		"zap+plain://hanzod.zt/0",
+		"zap+tls://hanzod.zt/0",
+		"tcp://hanzod.zt:9182",
+	}
+	for _, raw := range rejected {
+		err := ValidatePurePQKVURL(raw)
+		if err == nil {
+			t.Fatalf("ValidatePurePQKVURL(%q) = nil, want ErrPurePQRequired", raw)
+		}
+		if !errors.Is(err, ErrPurePQRequired) {
+			t.Fatalf("ValidatePurePQKVURL(%q) err = %v, want ErrPurePQRequired", raw, err)
+		}
+	}
+}
+
+func writeTestPurePQEnv(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+
+	caPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate CA ML-DSA-65: %v", err)
+	}
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "hanzo-pq-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPriv.PublicKey(), caPriv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	leafPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate leaf ML-DSA-65: %v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: DefaultZAPServerName},
+		DNSNames:     []string{DefaultZAPServerName},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafPriv.PublicKey(), caPriv)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafPriv)
+	if err != nil {
+		t.Fatalf("marshal leaf key: %v", err)
+	}
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
+	t.Setenv("HANZO_ZAP_TLS_KEY", keyPath)
+	t.Setenv("HANZO_ZAP_TLS_CA", caPath)
+	t.Setenv("HANZO_ZAP_TLS_SERVER_NAME", DefaultZAPServerName)
+	t.Setenv("PKG_S3_ACCESS_KEY", "test-ak")
+	t.Setenv("PKG_S3_SECRET_KEY", "test-sk")
+	t.Setenv("S3_ADMIN_ENDPOINT", "")
+	t.Setenv("S3_ENDPOINT", "")
+}
+
+func TestNewS3StoreFromEnv_CanonicalZapScheme(t *testing.T) {
+	writeTestPurePQEnv(t)
+
+	accepted := []struct {
+		endpoint string
+		kvURL    string
+		wantHost string
+	}{
+		{endpoint: "zap://s3.zt", kvURL: "zap://hanzod.zt/0", wantHost: "s3.zt"},
+		{endpoint: "zap://s3.zt/", kvURL: "zap://hanzod.zt/3", wantHost: "s3.zt"},
+		{endpoint: "zap+pq://s3.zt", kvURL: "zap+pq://hanzod.zt/3", wantHost: "s3.zt"},
+		{endpoint: "zap+purepq://s3.zt:9005", kvURL: "zap+purepq://hanzod.zt:9182/3", wantHost: "s3.zt:9005"},
+		{endpoint: "https://s3-http.zt:9005", kvURL: "", wantHost: "s3-http.zt:9005"},
+	}
+	for _, tc := range accepted {
+		t.Run("accept_"+tc.endpoint, func(t *testing.T) {
+			t.Setenv("PKG_S3_ENDPOINT", tc.endpoint)
+			t.Setenv("PKG_KV_URL", tc.kvURL)
+			t.Setenv("KV_URL", "")
+			st, err := NewS3StoreFromEnv()
+			if err != nil {
+				t.Fatalf("NewS3StoreFromEnv(ep=%q, kv=%q): %v", tc.endpoint, tc.kvURL, err)
+			}
+			defer func() { _ = st.Close() }()
+			u := st.client.EndpointURL()
+			if u.Scheme != "https" || u.Host != tc.wantHost {
+				t.Fatalf("S3 endpoint URL = %s, want https://%s", u.String(), tc.wantHost)
+			}
+			if tc.kvURL != "" && st.kv == nil {
+				t.Fatalf("expected KV client initialized for %q", tc.kvURL)
+			}
+		})
+	}
+
+	rejectedEndpoints := []string{
+		"http://s3.zt",
+		"tcp://s3.zt:9005",
+		"kv://s3.zt",
+		"redis://s3.zt",
+		"zap+plain://s3.zt",
+		"zap+tls://s3.zt",
+		"zap://",
+	}
+	for _, ep := range rejectedEndpoints {
+		t.Run("reject_ep_"+ep, func(t *testing.T) {
+			t.Setenv("PKG_S3_ENDPOINT", ep)
+			t.Setenv("PKG_KV_URL", "")
+			t.Setenv("KV_URL", "")
+			_, err := NewS3StoreFromEnv()
+			if err == nil || !errors.Is(err, ErrPurePQRequired) {
+				t.Fatalf("NewS3StoreFromEnv(ep=%q) err = %v, want ErrPurePQRequired", ep, err)
+			}
+		})
+	}
+
+	rejectedKV := []string{
+		"kv://hanzod.zt/0",
+		"redis://hanzod.zt/0",
+		"http://hanzod.zt/0",
+		"https://hanzod.zt/0",
+		"zap+plain://hanzod.zt/0",
+		"zap+tls://hanzod.zt/0",
+	}
+	for _, kvURL := range rejectedKV {
+		t.Run("reject_kv_"+kvURL, func(t *testing.T) {
+			t.Setenv("PKG_S3_ENDPOINT", "zap://s3.zt")
+			t.Setenv("PKG_KV_URL", kvURL)
+			t.Setenv("KV_URL", "")
+			_, err := NewS3StoreFromEnv()
+			if err == nil || !errors.Is(err, ErrPurePQRequired) {
+				t.Fatalf("NewS3StoreFromEnv(kv=%q) err = %v, want ErrPurePQRequired", kvURL, err)
+			}
+		})
 	}
 }

@@ -214,15 +214,29 @@ func ValidatePurePQHTTPURL(rawURL string) error {
 	}
 }
 
-// ValidatePurePQKVURL rejects plaintext redis:// and legacy zap:// URLs
-// fail-closed, permitting only Pure-PQ ZAP KV schemes (zap+pq://, zap+purepq://).
+// ValidatePurePQKVURL accepts canonical Pure-PQ ZAP KV URLs (zap://) as well
+// as compatibility aliases (zap+pq://, zap+purepq://), all of which enforce
+// Pure-PQ mTLS 1.3 (ML-KEM-1024 + full-chain ML-DSA-65/87) in hanzokv/go/v9.
+// Plaintext and non-PQ schemes (kv://, redis://, http://, https://,
+// zap+plain://, zap+tls://) are rejected fail-closed.
 func ValidatePurePQKVURL(rawURL string) error {
 	trimmed := strings.TrimSpace(rawURL)
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "zap+pq://") || strings.HasPrefix(lower, "zap+purepq://") {
-		return nil
+	if trimmed == "" {
+		return fmt.Errorf("%w: empty KV_URL", ErrPurePQRequired)
 	}
-	return fmt.Errorf("%w: KV_URL must use zap+pq:// or zap+purepq:// (got %q)", ErrPurePQRequired, trimmed)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid KV_URL %q: %w", ErrPurePQRequired, trimmed, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "zap", "zap+pq", "zap+purepq":
+		if strings.TrimSpace(u.Hostname()) == "" {
+			return fmt.Errorf("%w: KV_URL missing host in %q", ErrPurePQRequired, trimmed)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: KV_URL must use zap:// (or zap+pq://, zap+purepq://) (got %q)", ErrPurePQRequired, trimmed)
+	}
 }
 
 func loadPurePQBundle(tlsDir string) (tls.Certificate, *x509.CertPool, error) {

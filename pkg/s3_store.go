@@ -121,10 +121,13 @@ func NewS3StoreFromEnv(extra ...S3Option) (*S3Store, error) {
 	}
 	lower := strings.ToLower(ep)
 	switch {
-	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "tcp://"), strings.HasPrefix(lower, "zap://"):
-		return nil, fmt.Errorf("%w: plaintext S3 endpoint %q is forbidden", ErrPurePQRequired, ep)
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "tcp://"),
+		strings.HasPrefix(lower, "zap+plain://"), strings.HasPrefix(lower, "zap+tls://"):
+		return nil, fmt.Errorf("%w: plaintext or non-PQ S3 endpoint %q is forbidden", ErrPurePQRequired, ep)
 	case strings.HasPrefix(lower, "https://"):
 		ep = ep[len("https://"):]
+	case strings.HasPrefix(lower, "zap://"):
+		ep = ep[len("zap://"):]
 	case strings.HasPrefix(lower, "zap+pq://"):
 		ep = ep[len("zap+pq://"):]
 	case strings.HasPrefix(lower, "zap+purepq://"):
